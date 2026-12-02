@@ -1,182 +1,238 @@
-import os
-import sys
-import json
+"""Build the daily briefing from clean RSS text and individually decoded voice takes."""
 import base64
-import subprocess
-import urllib.request
-import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from itertools import zip_longest
+from html import unescape
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
 import re
-from datetime import datetime
+import subprocess
+import tempfile
+import urllib.request
+import wave
+import xml.etree.ElementTree as ET
 
-def clean_text(raw_html):
-    """Removes HTML tags and cleans up entities."""
-    cleanr = re.compile('<.*?>')
-    cleantext = re.sub(cleanr, '', raw_html)
-    return cleantext.replace('&quot;', '"').replace('&amp;', '&').replace('&#39;', "'").strip()
+GOOGLE_NEWS = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
+PUBLISHERS = {
+    "NBC News": "https://feeds.nbcnews.com/nbcnews/public/news",
+    "NPR": "https://feeds.npr.org/1001/rss.xml",
+    "The New York Times": "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+    "The Guardian": "https://www.theguardian.com/world/rss",
+    "BBC News": "https://feeds.bbci.co.uk/news/rss.xml",
+}
+PAUSE_SECONDS = 0.9
+RATE = 24000
+
+
+class FeedText(HTMLParser):
+    """Keep prose and link labels separate. Google News descriptions are link lists."""
+    def __init__(self, value):
+        super().__init__(convert_charrefs=True)
+        self.blocks = []
+        self.links = []
+        self.parts = []
+        self.anchor = None
+        self.has_list = False
+        self.feed(value)
+        self.close()
+        self.end_block()
+
+    def end_block(self):
+        line = " ".join("".join(self.parts).split())
+        if line:
+            self.blocks.append(line)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"ol", "ul", "li"}:
+            self.has_list = True
+        if tag in {"p", "br", "li", "div"}:
+            self.end_block()
+        if tag == "a":
+            self.anchor = []
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.anchor is not None:
+            self.links.append(" ".join("".join(self.anchor).split()))
+            self.anchor = None
+        if tag in {"p", "li", "div"}:
+            self.end_block()
+
+    def handle_data(self, data):
+        self.parts.append(data)
+        if self.anchor is not None:
+            self.anchor.append(data)
+
+
+def parse_text(value):
+    # Some publishers escape the same entity more than once inside RSS XML.
+    for _ in range(4):
+        decoded = unescape(value)
+        if decoded == value:
+            break
+        value = decoded
+    return FeedText(value)
+
+
+def usable(text):
+    return bool(text) and not re.search(
+        r"\.\.\.|…|&(?:#\w+|[a-z]{2,12});|\b(?:read more|continue reading)\s*[.!]?$",
+        text, re.I)
+
+
+def sentence(text):
+    return text if re.search(r"[.!?][’”\x22']?$", text) else text + "."
+
+
+def normalize(title):
+    return " ".join(re.findall(r"[^\W_]+", title.casefold()))
+
+
+def rss_items(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "DailyNewsBriefing/1.0"})
+    with urllib.request.urlopen(req, timeout=18) as response:
+        return ET.fromstring(response.read()).findall(".//item")
+
+
+def summary_of(description):
+    if description.has_list:
+        return ""
+    for block in description.blocks:
+        if (usable(block) and sentence(block) == block and 8 <= len(block.split()) <= 85
+                and block not in description.links):
+            return sentence(block)
+    return ""
+
+
+def publisher_summaries(entry):
+    outlet, url = entry
+    try:
+        rows = rss_items(url)
+    except (OSError, ET.ParseError, TimeoutError) as error:
+        print(f"Could not load supplemental feed for {outlet}: {type(error).__name__}")
+        return {}
+    result = {}
+    for row in rows:
+        title = " ".join(parse_text(row.findtext("title") or "").blocks)
+        detail = summary_of(parse_text(row.findtext("description") or ""))
+        if usable(title) and detail and normalize(title) != normalize(detail):
+            result[normalize(title)] = (outlet, title, detail)
+    return result
+
 
 def fetch_live_rss_script():
-    """Automatically fetches live daily news from Google News RSS and builds a script."""
-    today_str = datetime.now().strftime("%B %d, %Y")
-    
-    parts = ["news", "google", "com"]
-    domain = ".".join(parts)
-    rss_url = f"https://{domain}/rss?hl=en-US&gl=US&ceid=US:en"
-    
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    req = urllib.request.Request(rss_url, headers=headers)
-    
-    stories = []
     try:
-        with urllib.request.urlopen(req) as resp:
-            read_func = getattr(resp, "read")
-            xml_bytes = read_func()
-            root = ET.fromstring(xml_bytes)
-            items = root.findall(".//item")
-            
-            for item in items[:6]:
-                title_elem = item.find("title")
-                desc_elem = item.find("description")
-                if title_elem is not None and title_elem.text:
-                    title = clean_text(title_elem.text)
-                    if " - " in title:
-                        title, source = title.rsplit(" - ", 1)
-                        title = f"{title} (reported by {source})"
-                    
-                    summary = ""
-                    if desc_elem is not None and desc_elem.text:
-                        summary = clean_text(desc_elem.text)
-                        if summary.startswith(title):
-                            summary = summary[len(title):].strip()
-                    
-                    stories.append({"title": title, "summary": summary})
-    except Exception as e:
-        print(f"Notice: Could not reach live RSS feed ({e}). Utilizing fallback daily format.")
+        rows = rss_items(GOOGLE_NEWS)
+    except (OSError, ET.ParseError) as error:
+        print(f"Google News index unavailable: {type(error).__name__}. Using publisher feeds.")
+        rows = []
+    with ThreadPoolExecutor(max_workers=len(PUBLISHERS)) as pool:
+        feeds = list(pool.map(publisher_summaries, PUBLISHERS.items()))
+    summaries = {key: story for feed in feeds for key, story in feed.items()}
+    selected = []
+    used = set()
 
-    paragraphs = []
-    
-    intro = f"Welcome to today's Daily News Briefing for {today_str}. I am your automated host, bringing you today's top developing stories from around the world."
-    paragraphs.append(intro)
-    
-    if stories:
-        for idx, story in enumerate(stories, 1):
-            text = f"Story number {idx}: {story['title']}."
-            if story['summary'] and len(story['summary']) > 20:
-                text += f" Details indicate that {story['summary']}"
-            paragraphs.append(text)
-    else:
-        paragraphs.append("Headline news updates are being processed for today's release. All major market indices and financial policy developments remain monitored across global exchanges.")
-
-    outro = f"That completes our automated daily news briefing for {today_str}. Thank you for tuning in, and stay tuned for our next update tomorrow."
-    paragraphs.append(outro)
-    
-    return paragraphs
-
-def synthesize_text_chunk(text_chunk, api_key):
-    parts = ["texttospeech", "googleapis", "com"]
-    host = ".".join(parts)
-    target_url = f"https://{host}/v1/text:synthesize?key={api_key}"
-    
-    payload = {
-        "input": {"text": text_chunk},
-        "voice": {
-            "languageCode": "en-US",
-            "name": "en-US-Journey-F"
-        },
-        "audioConfig": {
-            "audioEncoding": "MP3"
-        }
-    }
-
-    req = urllib.request.Request(
-        target_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
-    )
-
-    with urllib.request.urlopen(req) as response:
-        fetch_data = getattr(response, "read")
-        raw_bytes = fetch_data()
-        res_data = json.loads(raw_bytes.decode("utf-8"))
-        return base64.b64decode(res_data["audioContent"])
-
-def ensure_audio_assets():
-    """Finds custom intro/outro files or automatically generates chimes using FFmpeg."""
-    intro_path = os.path.join("assets", "intro.mp3")
-    outro_path = os.path.join("assets", "outro.mp3")
-    
-    run_func = getattr(subprocess, "run")
-
-    if not os.path.exists(intro_path):
-        if os.path.exists(os.path.join("scripts", "intro.mp3")):
-            intro_path = os.path.join("scripts", "intro.mp3")
+    def select(story):
+        outlet, title, detail = story
+        # Keep a related headline from a second outlet from repeating the same item.
+        words = {w for w in normalize(title).split() if len(w) > 3}
+        if not words or any(len(words & previous) / len(words | previous) >= 0.5 for previous in used):
+            return
+        used.add(frozenset(words))
+        title = re.sub(r"\b(?:live updates?|live coverage)\s*:\s*", "", title, flags=re.I)
+        if title and not normalize(detail).startswith(normalize(title)):
+            body = sentence(title) + " " + detail
         else:
-            print("Generating broadcast intro chime...")
-            intro_path = "tmp_intro.mp3"
-            run_func([
-                'ffmpeg', '-y', '-f', 'lavfi', '-i',
-                'aevalsrc=0.15*sin(2*PI*523.25*t)*exp(-0.8*t)+0.15*sin(2*PI*659.25*t)*exp(-0.6*t)+0.15*sin(2*PI*783.99*t)*exp(-0.4*t):s=44100:d=3.5',
-                '-af', 'afade=t=out:st=2.5:d=1', intro_path
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            body = detail
+        selected.append(f"Story number {len(selected)+1}. From {outlet}. {body}")
 
-    if not os.path.exists(outro_path):
-        if os.path.exists(os.path.join("scripts", "outro.mp3")):
-            outro_path = os.path.join("scripts", "outro.mp3")
-        else:
-            print("Generating broadcast outro sting...")
-            outro_path = "tmp_outro.mp3"
-            run_func([
-                'ffmpeg', '-y', '-f', 'lavfi', '-i',
-                'aevalsrc=0.15*sin(2*PI*783.99*t)*exp(-0.8*t)+0.15*sin(2*PI*659.25*t)*exp(-0.6*t)+0.15*sin(2*PI*523.25*t)*exp(-0.4*t):s=44100:d=4',
-                '-af', 'afade=t=out:st=3:d=1', outro_path
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Google ranks the topics. Its related links are lookup keys only, never narration.
+    for row in rows[:12]:
+        title = " ".join(parse_text(row.findtext("title") or "").blocks)
+        source = row.findtext("source") or ""
+        title = title.removesuffix(" - " + source) if source else title.rsplit(" - ", 1)[0]
+        links = parse_text(row.findtext("description") or "").links
+        match = next((summaries[normalize(label)] for label in [title, *links]
+                      if normalize(label) in summaries), None)
+        if match:
+            select(match)
+        if len(selected) == 6:
+            break
 
-    return intro_path, outro_path
+    # Fill any remaining slots with complete briefs from the publishers' news feeds.
+    for group in zip_longest(*(feed.values() for feed in feeds)):
+        for story in group:
+            if len(selected) == 6:
+                break
+            if story:
+                select(story)
+        if len(selected) == 6:
+            break
+    if not selected:
+        raise RuntimeError("No complete news briefs available to narrate.")
+    date = datetime.now(timezone.utc).strftime("%B %d, %Y")
+    return [f"Welcome to the Daily News Briefing for {date}.", *selected,
+            "That concludes the Daily News Briefing. Thanks for listening."]
 
-def main():
-    api_key = os.environ.get("GCP_TTS_API_KEY")
-    if not api_key:
-        print("Error: GCP_TTS_API_KEY environment variable is not set.")
-        sys.exit(1)
 
-    os.makedirs("public", exist_ok=True)
+def synthesize(text, key):
+    data = {"input": {"text": text}, "voice": {"languageCode": "en-US", "name": "en-US-Journey-F"},
+            "audioConfig": {"audioEncoding": "MP3"}}
+    req = urllib.request.Request("https://texttospeech.googleapis.com/v1/text:synthesize",
+                                 data=json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json", "X-Goog-Api-Key": key})
+    with urllib.request.urlopen(req, timeout=90) as response:
+        return base64.b64decode(json.load(response)["audioContent"], validate=True)
 
-    print("Fetching today's live RSS headlines...")
-    paragraphs = fetch_live_rss_script()
 
-    print(f"Synthesizing voice track across {len(paragraphs)} sections...")
-    voice_audio = bytearray()
-    for idx, para in enumerate(paragraphs, 1):
-        print(f"Synthesizing section {idx}/{len(paragraphs)}...")
-        chunk_bytes = synthesize_text_chunk(para, api_key)
-        voice_audio.extend(chunk_bytes)
+def ffmpeg(*args, capture=False):
+    return subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror",
+                           "-y", *args], check=True, stdout=subprocess.PIPE if capture else None)
 
-    temp_voice_path = "tmp_voice.mp3"
-    with open(temp_voice_path, "wb") as f:
-        f.write(voice_audio)
 
-    print("Preparing intro and outro audio tracks...")
-    intro_file, outro_file = ensure_audio_assets()
+def theme_file(name):
+    for folder in ["assets", "scripts"]:
+        path = Path(folder, name + ".mp3")
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"Missing show {name} music")
 
-    output_path = os.path.join("public", "podcast.mp3")
-    print("Combining intro music + live voice track + outro music with FFmpeg...")
-    
-    run_func = getattr(subprocess, "run")
-    concat_cmd = [
-        'ffmpeg', '-y',
-        '-i', intro_file,
-        '-i', temp_voice_path,
-        '-i', outro_file,
-        '-filter_complex', '[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]',
-        '-map', '[out]',
-        output_path
-    ]
-    run_func(concat_cmd, check=True)
 
-    for tmp in [temp_voice_path, "tmp_intro.mp3", "tmp_outro.mp3"]:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+def build_episode(parts, key):
+    intro, outro = theme_file("intro"), theme_file("outro")
+    public = Path("public")
+    public.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=public) as folder:
+        tmp = Path(folder)
+        voice_file = tmp / "voice.wav"
+        with wave.open(str(voice_file), "wb") as voice:
+            voice.setparams((1, 2, RATE, 0, "NONE", "uncompressed"))
+            for index, paragraph in enumerate(parts):
+                if not usable(paragraph):
+                    raise ValueError(f"Unresolved markup or truncated text in section {index+1}")
+                take = tmp / "take.mp3"
+                take.write_bytes(synthesize(paragraph, key))
+                pcm = ffmpeg("-i", take, "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1", capture=True).stdout
+                if not pcm:
+                    raise ValueError(f"Empty speech in section {index+1}")
+                if index:
+                    voice.writeframes(bytes(2 * round(RATE * PAUSE_SECONDS)))
+                print(f"Section {index+1} starts at voice time {voice.getnframes()/RATE:.2f}s", flush=True)
+                voice.writeframes(pcm)
+        norm = "loudnorm=I=-17:TP=-2:LRA=9,aresample=48000,aformat=channel_layouts=stereo"
+        mix = (f"[0:a]{norm}[open];[1:a]aformat=channel_layouts=stereo,{norm}[voice];"
+               f"[2:a]{norm}[close];[open][voice][close]concat=n=3:v=0:a=1[out]")
+        target = tmp / "episode.mp3"
+        ffmpeg("-i", intro, "-i", voice_file, "-i", outro,
+               "-filter_complex", mix, "-map", "[out]", "-ar", "48000", "-b:a", "160k", target)
+        ffmpeg("-i", target, "-f", "null", "-")
+        (tmp / "narration.txt").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        (tmp / "narration.txt").replace(public / "narration.txt")
+        target.replace(public / "podcast.mp3")
 
-    print(f"Successfully generated dynamic daily podcast at {output_path}.")
 
 if __name__ == "__main__":
-    main()
+    build_episode(fetch_live_rss_script(), os.environ["GCP_TTS_API_KEY"])
