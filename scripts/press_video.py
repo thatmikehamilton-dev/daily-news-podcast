@@ -66,6 +66,15 @@ def frame(marker,cards,world,stamp):
         with Image.open(ASSETS/"station-logo.png") as logo:
             return logo.convert("RGB").resize((W,H), Image.Resampling.LANCZOS)
     if k=="close": return Image.open(ASSETS/"endcard.jpg").convert("RGB")
+    if k=="show-title":
+        im = ImageEnhance.Brightness(map_panel(world, (W, H))).enhance(.46)
+        draw = ImageDraw.Draw(im)
+        with Image.open(ASSETS/"bug.png") as bug:
+            im.paste(bug.convert("RGB"), (56, 45))
+        draw.text((W//2, 309), "The World Before Breakfast:", font=font(78), fill=WHITE, anchor="mm")
+        draw.rectangle((576, 378, 704, 382), fill=RED)
+        draw.text((W//2, 441), "Stories That Matter", font=font(50, True), fill=WHITE, anchor="mm")
+        return im
     banner=k in ("open","break","lighter")
     im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
     if banner:
@@ -104,7 +113,7 @@ def frame(marker,cards,world,stamp):
     return im
 
 def norm(w):return re.sub(r"[^a-z0-9]","",w.lower().replace("’","'"))
-def captions(audio,script):
+def captions(audio,script,first_story_at):
     model=WhisperModel("base.en",device="cpu",compute_type="int8",cpu_threads=3,
                        download_root=str(ROOT/"asr"),local_files_only=True)
     raw=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",str(audio),"-ar","16000","-ac","1","-f","f32le","-"])
@@ -118,6 +127,12 @@ def captions(audio,script):
     indices=list(times)
     starts=np.interp(np.arange(len(words)),indices,[times[k][0] for k in indices])
     ends=np.interp(np.arange(len(words)),indices,[times[k][1] for k in indices])
+    # The intro follows a variable-length tease and date. Use its spoken words
+    # and exclude the later sign-off, which repeats the program name.
+    intro = "and this is the world before breakfast".split()
+    normalized = [norm(word) for word in words]
+    title_at = next((float(starts[i+3]) for i in range(len(words)-len(intro)+1)
+                     if normalized[i:i+len(intro)] == intro and starts[i+3] < first_story_at), None)
     def ts(t):
         v=round(t*100);return f"{v//360000}:{v//6000%60:02}:{v//100%60:02}.{v%100:02}"
     header="""[Script Info]
@@ -136,7 +151,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         text=" ".join(words[i:j]).replace("{","").replace("}","")
         events.append(f"Dialogue: 0,{ts(starts[i])},{ts(max(starts[i]+.22,ends[j-1]))},Caption,,0,0,0,,{text}")
         i=j
-    return header+"\n".join(events)+"\n"
+    return header+"\n".join(events)+"\n", title_at
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("audio",type=Path);parser.add_argument("folder",type=Path)
@@ -155,12 +170,18 @@ def main():
     description=(f"The day’s important news, fast. {day:%A, %B %d, %Y}. {edition['tease']}\n\nMore news, gathered from around the world: https://presstimedaily.com\n\nCHAPTERS\n"+"\n".join(chapters)+"\n\nHOW THIS IS MADE\nHeadlines are compiled from published news reports. The anchor and announcer voices are AI-generated.")
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         root=Path(tmp);lst=[]
-        for i,m in enumerate(markers):
+        first_story_at = next(m["at"] for m in markers if m["kind"]=="story")
+        subtitles, title_at = captions(audio, audio.with_suffix(".txt").read_text(), first_story_at)
+        video_markers = list(markers)
+        if title_at is not None:
+            video_markers.append(dict(at=title_at, kind="show-title", index=0))
+            video_markers.sort(key=lambda m: m["at"])
+        for i,m in enumerate(video_markers):
             filename=f"s{i:02}.png";frame(m,cards,world,stamp).save(root/filename)
-            sec=(markers[i+1]["at"] if i+1<len(markers) else duration)-m["at"]
+            sec=(video_markers[i+1]["at"] if i+1<len(video_markers) else duration)-m["at"]
             lst.extend([f"file '{filename}'",f"duration {sec:.6f}"])
         lst.append(f"file '{filename}'");(root/"frames.txt").write_text("\n".join(lst))
-        (root/"captions.ass").write_text(captions(audio,audio.with_suffix(".txt").read_text()),encoding="utf-8-sig")
+        (root/"captions.ass").write_text(subtitles,encoding="utf-8-sig")
         thumb=map_panel(world,(W,H),cards[0][2],cards[0][3]);td=ImageDraw.Draw(thumb)
         td.rectangle((0,0,695,H),fill="#0c0e10");thumb.paste(Image.open(ASSETS/"bug.png").resize((132,112)),(42,35))
         face=font(70); head=lines(cards[0][0].upper(),face,595)
