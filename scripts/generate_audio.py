@@ -16,7 +16,7 @@ def clean_text(raw_html):
 
 def fetch_live_rss_script():
     """Automatically fetches live daily news from Google News RSS and builds a script."""
-    today_str = [suspicious link removed]().strftime("%B %d, %Y")
+    today_str = datetime.now().strftime("%B %d, %Y")
     
     parts = ["news", "google", "com"]
     domain = ".".join(parts)
