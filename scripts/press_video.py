@@ -11,7 +11,7 @@ import tempfile
 
 import numpy as np
 from faster_whisper import WhisperModel
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 from scripts.press_time import ASSETS, ROOT
 
 W,H = 1280,720
@@ -71,9 +71,13 @@ def frame(marker,cards,world,stamp):
         draw = ImageDraw.Draw(im)
         with Image.open(ASSETS/"bug.png") as bug:
             im.paste(bug.convert("RGB"), (56, 45))
-        draw.text((W//2, 309), "The World Before Breakfast:", font=font(78), fill=WHITE, anchor="mm")
-        draw.rectangle((576, 378, 704, 382), fill=RED)
-        draw.text((W//2, 441), "Stories That Matter", font=font(50, True), fill=WHITE, anchor="mm")
+        with Image.open(Path(__file__).parent / "assets" / "coffee-cup.png") as source:
+            cup = source.convert("RGBA")
+            cup.thumbnail((248, 220), Image.Resampling.LANCZOS)
+            im.paste(cup, (78, 305), cup)
+        draw.text((365, 323), "The World Before Breakfast:", font=font(70), fill=WHITE, anchor="lm")
+        draw.rectangle((368, 381, 488, 385), fill=RED)
+        draw.text((365, 436), "Stories That Matter", font=font(48, True), fill=WHITE, anchor="lm")
         return im
     banner=k in ("open","break","lighter")
     im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
@@ -111,6 +115,25 @@ def frame(marker,cards,world,stamp):
         d.rectangle((712,y,717,y+len(rows)*31),fill=RED)
         for line in rows:d.text((735,y),line,font=df,fill="#dadde0");y+=31
     return im
+
+STEAM_FRAMES = 100  # A four-second loop at the slideshow input rate of 25 fps.
+
+def with_steam(card, frame_index):
+    mist = Image.new("L", (150, 164))
+    brush = ImageDraw.Draw(mist)
+    for offset, x in ((0.0, 47), (.37, 68), (.71, 85)):
+        progress = (frame_index / STEAM_FRAMES + offset) % 1
+        opacity = round(155 * math.sin(math.pi * progress) ** .85)
+        points = []
+        for step in range(37):
+            t = step / 36
+            drift = (5 + 8*t) * math.sin(2*math.pi*(t + progress - offset/2))
+            points.append((x + drift + 10*progress, 156 - 86*progress - 58*t))
+        brush.line(points, fill=opacity, width=3)
+    soft = mist.filter(ImageFilter.GaussianBlur(2.4))
+    result = card.copy()
+    result.paste((250, 242, 224), (113, 167, 263, 331), soft)
+    return result
 
 def norm(w):return re.sub(r"[^a-z0-9]","",w.lower().replace("’","'"))
 def captions(audio,script,first_story_at):
@@ -177,8 +200,17 @@ def main():
             video_markers.append(dict(at=title_at, kind="show-title", index=0))
             video_markers.sort(key=lambda m: m["at"])
         for i,m in enumerate(video_markers):
-            filename=f"s{i:02}.png";frame(m,cards,world,stamp).save(root/filename)
+            card = frame(m,cards,world,stamp)
             sec=(video_markers[i+1]["at"] if i+1<len(video_markers) else duration)-m["at"]
+            if m["kind"] == "show-title":
+                for tick in range(math.ceil(sec*25)):
+                    phase = tick % STEAM_FRAMES
+                    filename = f"steam-{phase:03}.png"
+                    if tick < STEAM_FRAMES:
+                        with_steam(card, phase).save(root/filename, compress_level=1)
+                    lst.extend([f"file '{filename}'", f"duration {min(.04, sec-tick/25):.6f}"])
+                continue
+            filename=f"s{i:02}.png";card.save(root/filename)
             lst.extend([f"file '{filename}'",f"duration {sec:.6f}"])
         lst.append(f"file '{filename}'");(root/"frames.txt").write_text("\n".join(lst))
         (root/"captions.ass").write_text(subtitles,encoding="utf-8-sig")
