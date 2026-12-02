@@ -31,8 +31,9 @@ def channel(session):
 
 def authorize(file):
     flow=InstalledAppFlow.from_client_secrets_file(str(file),SCOPES,autogenerate_code_verifier=True)
-    cred=flow.run_local_server(host="127.0.0.1",port=8765,open_browser=False,prompt="select_account consent",
-                               access_type="offline",timeout_seconds=600)
+    port = int(os.environ.get("PRESS_TIME_SIGNIN_PORT", "8765"))
+    cred=flow.run_local_server(host="127.0.0.1",port=port,open_browser=False,prompt="select_account consent",
+                               access_type="offline",timeout_seconds=3600)
     if not cred.refresh_token or not channel(AuthorizedSession(cred)):
         raise SystemExit("Choose the Press Time Daily channel and grant offline access.")
     CONFIG.mkdir(parents=True,exist_ok=True,mode=0o700)
