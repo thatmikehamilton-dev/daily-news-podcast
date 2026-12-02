@@ -13,11 +13,14 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import sherpa_onnx
 
-from scripts.generate_audio import fetch_live_rss_script, publisher_summaries, usable
+from scripts.generate_audio import fetch_live_rss_script, narration_text, publisher_summaries, usable
 
 ROOT = Path.home() / ".local/share/press-time"
 ASSETS = ROOT / "press-time-assets"
 RATE = 44100
+NEWSROOM_GAIN_DB = -2.0
+
+
 def create_presenter():
     model = ROOT / "sherpa-onnx-pocket-tts-int8-2026-01-26"
     files = dict(lm_flow="lm_flow.int8.onnx", lm_main="lm_main.int8.onnx", encoder="encoder.onnx",
@@ -64,30 +67,31 @@ def ffmpeg(*args, data=None):
 def render(edition, output, cache):
     engine, options = create_presenter()
     bed_data = ffmpeg("-i", str(ASSETS / "newsroom.flac"), "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-")
-    bed = np.frombuffer(bed_data, "<f4").reshape(-1, 2)
+    bed = np.frombuffer(bed_data, "<f4").reshape(-1, 2) * np.float32(10 ** (NEWSROOM_GAIN_DB / 20))
     cursor = 0
     markers = []
 
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         tmp = Path(temp)
         with (tmp / "program.pcm").open("wb") as stream:
-            def mark(kind, text, index=0):
-                markers.append(dict(at=stream.tell() / (RATE*2*4), kind=kind, text=text, index=index))
+            def mark(kind, text, index=0, offset_frames=0):
+                markers.append(dict(at=(stream.tell() // 8 + offset_frames) / RATE, kind=kind, text=text, index=index))
 
             def sound(name):
                 data = ffmpeg("-i", str(ASSETS / (name + ".flac")), "-ar", str(RATE), "-ac", "2", "-f", "f32le", "-")
                 stream.write(data)
 
-            def read(text):
+            def read(text, *, first_headline=False):
                 nonlocal cursor
                 if not usable(text):
                     raise ValueError("Invalid text in narration")
-                key = hashlib.sha256(text.encode()).hexdigest()
+                spoken = narration_text(text)
+                key = hashlib.sha256(spoken.encode()).hexdigest()
                 f = cache / (key + ".pcm")
                 if not f.exists():
                     pieces = []
                     # Short phrases keep the reference-conditioned read clear and avoid model limits.
-                    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z“])', text.replace("U.S.", "US").replace("F.A.A.", "FAA"))
+                    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z“])', spoken.replace("U.S.", "US").replace("F.A.A.", "FAA"))
                     for sentence in sentences:
                         if not sentence.strip():
                             continue
@@ -109,14 +113,22 @@ def render(edition, output, cache):
                     mono.tofile(staged)
                     staged.replace(f)
                 mono = np.fromfile(f, dtype="<f4")
+                if first_headline:
+                    # Use the dry presenter track so the station ID and room noise cannot trigger the cut.
+                    window = RATE // 100
+                    frames = mono[:len(mono) // window * window].reshape(-1, window)
+                    active = np.flatnonzero(np.mean(frames ** 2, axis=1) > 0.005 ** 2)
+                    if not active.size:
+                        raise ValueError("The opening headline contains no audible speech")
+                    mark("open", "Today's headlines", offset_frames=int(active[0]) * window)
                 indices = (np.arange(len(mono)) + cursor) % len(bed)
                 stream.write((np.clip(mono[:,None] + bed[indices], -.99, .99)).astype("<f4").tobytes())
                 cursor = (cursor + len(mono)) % len(bed)
                 print("Recorded:", text[:60], flush=True)
 
-            mark("open", "Today's headlines")
+            mark("station-id", "Today's headlines")
             sound("station-open")
-            read(edition["tease"])
+            read(edition["tease"], first_headline=True)
             sound("tease-sting")
             sound("good-morning")
             read("It's " + edition["date"] + ".")

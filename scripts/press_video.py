@@ -62,6 +62,9 @@ def map_panel(world,size,lat=None,lon=None):
 
 def frame(marker,cards,world,stamp):
     k=marker["kind"]; i=marker["index"]
+    if k=="station-id":
+        with Image.open(ASSETS/"station-logo.png") as logo:
+            return logo.convert("RGB").resize((W,H), Image.Resampling.LANCZOS)
     if k=="close": return Image.open(ASSETS/"endcard.jpg").convert("RGB")
     banner=k in ("open","break","lighter")
     im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
@@ -144,6 +147,8 @@ def main():
     title=edition.get("youtube_title") or f"World Headlines: {cards[0][0][:65]} | {day:%b %d, %Y}"
     chapters=[];last=-10
     for m in markers:
+        if m["kind"]=="open" and chapters:
+            continue  # The station ID and headline tease share the opening chapter.
         sec=int(m["at"]);label=cards[m["index"]][0] if m["kind"] in ("story","after") else m["text"]
         if sec-last>=10 and duration-sec>=10 and m["kind"] not in ("lighter","break"):
             chapters.append(f"{sec//60}:{sec%60:02d} {label}");last=sec

@@ -178,8 +178,13 @@ def fetch_live_rss_script():
             "That concludes the Daily News Briefing. Thanks for listening."]
 
 
+def narration_text(text):
+    # Keep the printed designation in the script and captions. Spell it out only for speech.
+    return re.sub(r"\bAR\s*[-‐‑‒–—−]?\s*15(?=s?\b)", "A R fifteen", text, flags=re.I)
+
+
 def synthesize(text, key):
-    data = {"input": {"text": text}, "voice": {"languageCode": "en-US", "name": "en-US-Journey-F"},
+    data = {"input": {"text": narration_text(text)}, "voice": {"languageCode": "en-US", "name": "en-US-Journey-F"},
             "audioConfig": {"audioEncoding": "MP3"}}
     req = urllib.request.Request("https://texttospeech.googleapis.com/v1/text:synthesize",
                                  data=json.dumps(data).encode(),
